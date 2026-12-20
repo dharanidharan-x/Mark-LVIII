@@ -48,3 +48,5 @@ desktop.ini
 logs/
 downloads/
 screenshots/
+config/api_keys.json
+memory/routines.json
