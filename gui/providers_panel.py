@@ -188,6 +188,31 @@ class ProvidersOverlay(_HudOverlay):
         cards.addWidget(self._card_local)
         outer.addLayout(cards)
 
+        # Gemini credentials are independent of the local pipeline. Keep this
+        # section outside the mode-specific body so either setup can configure
+        # Gemini without first installing or selecting a local engine.
+        key_box, key_lay = self._box([])
+        key_lay.addWidget(self._label("GEMINI API KEY", 9, C.PRI, bold=True))
+        key_lay.addWidget(self._label(
+            "Enter a new key or replace the saved key. The current key is never shown.",
+            7, C.TEXT_DIM))
+        key_row = QHBoxLayout()
+        self._gemini_key_input = QLineEdit()
+        self._gemini_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self._gemini_key_input.setPlaceholderText("Paste Gemini API key")
+        self._gemini_key_input.setClearButtonEnabled(True)
+        self._gemini_key_input.setFont(hud_font(8))
+        key_row.addWidget(self._gemini_key_input, 1)
+        save_key_btn = QPushButton("SAVE KEY")
+        save_key_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_key_btn.clicked.connect(self._save_gemini_key)
+        key_row.addWidget(save_key_btn)
+        key_lay.addLayout(key_row)
+        self._gemini_key_status = self._label("", 7, C.TEXT_DIM,
+                                             align=Qt.AlignmentFlag.AlignLeft)
+        key_lay.addWidget(self._gemini_key_status)
+        outer.addWidget(key_box)
+
         # ── Body ────────────────────────────────────────────────────────────
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -395,6 +420,39 @@ class ProvidersOverlay(_HudOverlay):
         self._refresh_cards()
         QTimer.singleShot(0, self._rebuild_body)
 
+    def _save_gemini_key(self) -> None:
+        key = self._gemini_key_input.text().strip()
+        if not key:
+            self._gemini_key_status.setText("Enter a key to save or replace it.")
+            self._gemini_key_status.setStyleSheet(
+                f"color: {C.RED}; background: transparent; border: none;")
+            return
+        try:
+            from memory.config_manager import save_api_keys, update_config
+            save_api_keys(key)
+            # A saved Gemini key is an explicit selection to use cloud setup.
+            update_config(local_only=False)
+            from core import gemini
+            if gemini.api_key(refresh=True) != key:
+                raise RuntimeError("credential verification failed")
+        except Exception:
+            # Do not include exception text: credential-bearing SDK errors can
+            # echo request details.
+            self._gemini_key_status.setText(
+                "Could not save the key. Check settings access and try again.")
+            self._gemini_key_status.setStyleSheet(
+                f"color: {C.RED}; background: transparent; border: none;")
+            return
+        self._gemini_key_input.clear()
+        self._gemini_key_input.setPlaceholderText("Key saved")
+        self._gemini_key_status.setText("Gemini key saved.")
+        self._gemini_key_status.setStyleSheet(
+            f"color: {C.GREEN}; background: transparent; border: none;")
+        # The settings panel stays open; a running Gemini session is rebuilt
+        # only when Gemini Live is the selected mode.
+        if self._mode == "gemini":
+            self.changed.emit()
+
     def _box(self, title_widgets: list) -> tuple[QWidget, QVBoxLayout]:
         """A bordered section. Grouping is the difference between three
         decisions and eleven controls."""
@@ -409,9 +467,11 @@ class ProvidersOverlay(_HudOverlay):
         return w, lay
 
     def _label(self, text: str, size: int = 8, colour: str = None,
-               bold: bool = False) -> QLabel:
+               bold: bool = False,
+               align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft) -> QLabel:
         lb = QLabel(text)
         lb.setWordWrap(True)
+        lb.setAlignment(align)
         lb.setFont(hud_font(size,
                          QFont.Weight.Bold if bold else QFont.Weight.Normal))
         lb.setStyleSheet(f"color: {colour or C.TEXT_MED}; background: transparent; "
@@ -1131,7 +1191,7 @@ class ProvidersOverlay(_HudOverlay):
         threading.Thread(target=work, daemon=True).start()
 
     def _apply(self) -> None:
-        from memory.config_manager import save_providers
+        from memory.config_manager import save_providers, update_config
 
         # ONE write, not five. See save_providers for what the five cost.
         creds = {sid: self._values(sid) for sid in list(self._edits)}
@@ -1146,6 +1206,9 @@ class ProvidersOverlay(_HudOverlay):
             sidecar_first=self._first_combo.currentData() == "before",
             coding=self._coding,
         )
+        # Selecting either engine is an explicit setup choice. Keep pipeline
+        # assignments and provider credentials intact for later switching.
+        update_config(local_only=False)
 
         # Providers are cached by configuration; a changed setting must not go
         # on being served by an object built from the old one.

@@ -72,13 +72,9 @@ import time
 import threading
 from pathlib import Path
 from typing import Optional
+from core.paths import api_keys_file
 
-if getattr(sys, "frozen", False):
-    _BASE = Path(sys.executable).parent
-else:
-    _BASE = Path(__file__).resolve().parent.parent
-
-_KEY_FILE = _BASE / "config" / "api_keys.json"
+_KEY_FILE = api_keys_file()
 
 # Ladders, tried left to right. Change a model HERE and the whole app follows.
 FAST = "fast"      # short classification, extraction, one-line decisions
@@ -246,6 +242,7 @@ MIN_TIMEOUT_MS = 10_000
 
 _key_lock = threading.Lock()
 _cached_key: str | None = None
+_cached_key_mtime_ns: int | None = None
 
 # A rung that answered 429 is out of quota, and on the free tier it will stay
 # that way for a while. Retrying it on every single call is a wasted round trip
@@ -376,14 +373,19 @@ def _cooling(model: str) -> bool:
 
 
 def api_key(refresh: bool = False) -> str:
-    """The Gemini key from config/api_keys.json. Cached; never raises."""
-    global _cached_key
+    """The central config's Gemini key. Cached, but notices atomic file updates."""
+    global _cached_key, _cached_key_mtime_ns
     with _key_lock:
-        if _cached_key is not None and not refresh:
+        try:
+            current_mtime_ns = _KEY_FILE.stat().st_mtime_ns
+        except OSError:
+            current_mtime_ns = None
+        if (_cached_key is not None and not refresh
+                and current_mtime_ns == _cached_key_mtime_ns):
             return _cached_key
         try:
-            data = json.loads(_KEY_FILE.read_text(encoding="utf-8"))
-            new_key = str(data.get("gemini_api_key") or "")
+            from memory.config_manager import get_gemini_key
+            new_key = str(get_gemini_key() or "")
         except Exception:
             new_key = ""
         if _cached_key is not None and new_key != _cached_key:
@@ -392,6 +394,10 @@ def api_key(refresh: bool = False) -> str:
                 _cooldown.clear()
                 _gone.clear()
         _cached_key = new_key
+        try:
+            _cached_key_mtime_ns = _KEY_FILE.stat().st_mtime_ns
+        except OSError:
+            _cached_key_mtime_ns = None
         return _cached_key
 
 

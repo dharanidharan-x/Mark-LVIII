@@ -1,24 +1,28 @@
 import functools
 import json
 import os
-import sys
 import threading
 import time
 from pathlib import Path
+from core.paths import api_keys_file, app_dir, config_dir as user_config_dir, copy_legacy_file_if_missing, data_dir, is_compiled
 
 def get_base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
+    return data_dir()
 
 BASE_DIR    = get_base_dir()
-CONFIG_DIR  = BASE_DIR / "config"
-CONFIG_FILE = CONFIG_DIR / "api_keys.json"
+CONFIG_DIR  = user_config_dir()
+CONFIG_FILE = api_keys_file()
+
+def _migrate_legacy_config() -> None:
+    if is_compiled():
+        copy_legacy_file_if_missing(app_dir() / "config" / "api_keys.json", CONFIG_FILE)
 
 def ensure_config_dir() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    _migrate_legacy_config()
 
 def config_exists() -> bool:
+    _migrate_legacy_config()
     return CONFIG_FILE.exists()
 
 
@@ -68,6 +72,7 @@ def _read_for_write() -> dict:
     A file that exists but cannot be parsed is set aside as
     api_keys.json.broken-<time> rather than silently replaced by one key — it
     may be a hand edit with a missing comma, and it still holds the user's key."""
+    _migrate_legacy_config()
     if not CONFIG_FILE.exists():
         return {}
     last = None
@@ -98,6 +103,7 @@ def save_api_keys(gemini_api_key: str) -> None:
     _write_config(data)
 
 def load_api_keys() -> dict:
+    _migrate_legacy_config()
     if not CONFIG_FILE.exists():
         return {}
     for attempt in range(3):

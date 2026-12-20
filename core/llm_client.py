@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Callable, Generator
 
 import requests
+from core.paths import api_keys_file
 
 # Matches a sentence boundary: [.!?] followed by whitespace, or a blank line.
 # Avoids splitting on decimals (3.5) because those have no space after the dot.
@@ -37,7 +38,7 @@ def get_base_dir() -> Path:
 
 
 BASE_DIR    = get_base_dir()
-CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
+CONFIG_PATH = api_keys_file()
 
 _DEFAULTS = {
     "llm_url":      "http://localhost:11434",

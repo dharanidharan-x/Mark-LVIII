@@ -3,17 +3,15 @@ import re
 from datetime import datetime
 from threading import Lock
 from pathlib import Path
-import sys
+from core.paths import app_dir, copy_legacy_file_if_missing, data_dir, is_compiled, long_term_memory_path
 
 
 def get_base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
+    return data_dir()
 
 
 BASE_DIR         = get_base_dir()
-MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
+MEMORY_PATH      = long_term_memory_path()
 _lock            = Lock()
 MAX_VALUE_LENGTH = 380
 
@@ -55,6 +53,7 @@ def _empty_memory() -> dict:
     }
 
 def load_memory() -> dict:
+    _migrate_legacy_memory()
     if not MEMORY_PATH.exists():
         return _empty_memory()
     with _lock:
@@ -70,6 +69,11 @@ def load_memory() -> dict:
         except Exception as e:
             print(f"[Memory] ⚠️ Load error: {e}")
             return _empty_memory()
+
+
+def _migrate_legacy_memory() -> None:
+    if is_compiled():
+        copy_legacy_file_if_missing(app_dir() / "memory" / "long_term.json", MEMORY_PATH)
 
 def _all_entries(memory: dict) -> list[tuple]:
     entries = []
@@ -118,6 +122,7 @@ def _trim_to_limit(memory: dict) -> dict:
 def save_memory(memory: dict) -> None:
     if not isinstance(memory, dict):
         return
+    _migrate_legacy_memory()
     memory = _trim_to_limit(memory)
     MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
     with _lock:

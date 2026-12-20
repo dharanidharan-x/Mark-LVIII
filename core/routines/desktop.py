@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
+from core.paths import app_dir, copy_legacy_file_if_missing, is_compiled, routines_path as user_routines_path
 
-_BASE = Path(__file__).resolve().parent.parent.parent
+_BASE = app_dir()
 _lock = threading.Lock()
 _engine = None
 
@@ -34,7 +35,10 @@ DEFAULT_FOCUSES = [
 
 
 def routines_path() -> Path:
-    return _BASE / "memory" / "routines.json"
+    path = user_routines_path()
+    if is_compiled():
+        copy_legacy_file_if_missing(_BASE / "memory" / "routines.json", path)
+    return path
 
 
 def seed_defaults(engine, brief_enabled: bool) -> None:

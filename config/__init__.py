@@ -2,7 +2,9 @@
 import json, os, platform
 from pathlib import Path
 
-_CONFIG_PATH = Path(__file__).parent / "api_keys.json"
+from core.paths import api_keys_file
+
+_CONFIG_PATH = api_keys_file()
 
 def _platform_os() -> str:
     """Auto-detect OS when config file is absent."""
@@ -12,8 +14,8 @@ def _platform_os() -> str:
 
 def get_config() -> dict:
     try:
-        with open(_CONFIG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+        from memory.config_manager import load_api_keys
+        return load_api_keys()
     except Exception:
         return {}
 

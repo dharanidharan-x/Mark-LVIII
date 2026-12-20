@@ -4,6 +4,7 @@ import json
 import re
 import time
 from pathlib import Path
+from core.paths import api_keys_file
 
 
 def get_base_dir():
@@ -12,7 +13,7 @@ def get_base_dir():
     return Path(__file__).resolve().parent.parent
 
 BASE_DIR           = get_base_dir()
-API_CONFIG_PATH    = BASE_DIR / "config" / "api_keys.json"
+API_CONFIG_PATH    = api_keys_file()
 DESKTOP            = Path.home() / "Desktop"
 MAX_BUILD_ATTEMPTS = 3
 # Model choice lives in core/gemini.py, and so does the timeout and the
@@ -22,8 +23,8 @@ from core import gemini
 
 
 def _get_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+    from memory.config_manager import get_gemini_key
+    return str(get_gemini_key() or "")
 
 
 def _get_gemini(tier: str = gemini.SMART):

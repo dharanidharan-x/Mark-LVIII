@@ -510,7 +510,7 @@ class MainWindow(QMainWindow):
             cam_idx = 0
             try:
                 import json as _j
-                cfg = _j.loads((CONFIG_DIR / "api_keys.json").read_text())
+                cfg = _read_full_config()
                 cam_idx = int(cfg.get("camera_index", 0))
             except Exception:
                 pass

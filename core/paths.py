@@ -17,6 +17,8 @@ clean install, test in a copy of the folder.
 from __future__ import annotations
 
 import sys
+import os
+import shutil
 from pathlib import Path
 
 # The program's name on disk and in file names (".jarvis_profiles", "jarvis_screenshot.png").
@@ -37,8 +39,13 @@ def app_dir() -> Path:
 
 
 def data_dir() -> Path:
-    """The folder the program writes to — where config/ and memory/ are."""
-    return app_dir()
+    """Writable root: project root in development, Local AppData when frozen."""
+    if not is_compiled():
+        return _SOURCE_ROOT
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "MAYA"
+    return Path.home() / "AppData" / "Local" / "MAYA"
 
 
 def resource(*parts: str) -> Path:
@@ -56,13 +63,61 @@ def config_dir() -> Path:
     return data("config")
 
 
+def config_file() -> Path:
+    return config_dir() / "api_keys.json"
+
+
 def memory_dir() -> Path:
     return data("memory")
 
 
+def long_term_memory_path() -> Path:
+    return memory_dir() / "long_term.json"
+
+
+def routines_path() -> Path:
+    return memory_dir() / "routines.json"
+
+
+def plugins_dir() -> Path:
+    return data("plugins")
+
+
+def logs_dir() -> Path:
+    return data("logs")
+
+
+def tasks_dir() -> Path:
+    return data("memory", "tasks")
+
+
+def reports_dir() -> Path:
+    return data("reports")
+
+
+def copy_legacy_file_if_missing(source: Path, destination: Path) -> bool:
+    """Copy opaque bytes once without replacing an existing destination."""
+    source, destination = Path(source), Path(destination)
+    if source == destination or not source.is_file():
+        return False
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with source.open("rb") as src, destination.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        return True
+    except FileExistsError:
+        return False
+    except Exception:
+        try:
+            destination.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def api_keys_file() -> Path:
     """config/api_keys.json — the settings file every module reads."""
-    return data("config", "api_keys.json")
+    return config_file()
 
 
 def pip_install_argv(*packages: str) -> list[str] | None:

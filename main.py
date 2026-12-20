@@ -77,6 +77,7 @@ from memory.config_manager     import (
     get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
 )
 from core                     import gemini as _gemini
+from core.paths               import api_keys_file
 from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
@@ -98,7 +99,7 @@ def get_base_dir():
     return Path(__file__).resolve().parent
 
 BASE_DIR        = get_base_dir()
-API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
+API_CONFIG_PATH = api_keys_file()
 PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
 # The conversation's model. A NAME, not a decision: the ladder lives in
 # core/gemini.py and this is only whichever rung is currently in use, kept here
@@ -326,8 +327,159 @@ def _render_prompt(template: str, values: dict) -> str:
 
 
 def _get_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+    from memory.config_manager import get_gemini_key
+    key = get_gemini_key()
+    if not key:
+        raise RuntimeError("No Gemini API key is configured.")
+    return str(key)
+
+
+def _live_error_details(exc: BaseException) -> tuple[str, int | None, int | None]:
+    """Return a safe category, HTTP status and WebSocket close code.
+
+    Exception text is used only for narrow classification and is never returned
+    or logged. SDK and transport exceptions expose status/code inconsistently,
+    so inspect a small allowlist of numeric attributes and nested response data.
+    """
+    text = str(exc).lower()
+
+    def _number(value):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+        return None
+
+    status = None
+    for name in ("status_code", "http_status", "status"):
+        status = _number(getattr(exc, name, None))
+        if status is not None:
+            break
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        for name in ("status_code", "status"):
+            status = _number(getattr(response, name, None))
+            if status is not None:
+                break
+
+    close_code = _number(getattr(exc, "close_code", None))
+    if close_code is None:
+        candidate = _number(getattr(exc, "code", None))
+        if candidate is not None and 1000 <= candidate <= 4999:
+            close_code = candidate
+    if close_code is None:
+        context = getattr(exc, "__context__", None)
+        for _ in range(3):
+            if context is None:
+                break
+            received = getattr(context, "rcvd", None)
+            for candidate in (getattr(received, "code", None),
+                              getattr(context, "close_code", None),
+                              getattr(context, "code", None)):
+                candidate = _number(candidate)
+                if candidate is not None and 1000 <= candidate <= 4999:
+                    close_code = candidate
+                    break
+            if close_code is not None:
+                break
+            context = getattr(context, "__context__", None)
+
+    invalid_key_markers = (
+        "api key not valid", "api_key_invalid", "invalid api key",
+        "api key expired", "api key is invalid",
+    )
+    if any(marker in text for marker in invalid_key_markers):
+        category = "invalid_api_key"
+    elif status in (401, 403) or any(marker in text for marker in (
+            "unauthenticated", "authentication failed", "unauthorized",
+            "permission denied", "forbidden")):
+        category = "authentication_failure"
+    elif (status in (408, 502, 503, 504)
+          or isinstance(exc, (TimeoutError, asyncio.TimeoutError, OSError,
+                          ConnectionError))
+          or any(marker in text for marker in (
+              "timed out", "timeout", "getaddrinfo", "connection refused",
+              "network is unreachable", "cannot connect"))):
+        category = "network_timeout"
+    elif (status == 404 or any(marker in text for marker in (
+            "model not found", "not found", "not supported", "unsupported api",
+            "unsupported version", "unknown model"))):
+        category = "unsupported_api_or_model"
+    elif close_code is not None or any(marker in type(exc).__name__.lower()
+                                        for marker in ("websocket", "protocol")):
+        category = "websocket_protocol_failure"
+    else:
+        category = "other"
+    return category, status, close_code
+
+
+def _safe_live_error_explanation(exc: BaseException) -> str:
+    """Map SDK details to a fixed technical summary; never return raw text.
+
+    `APIError.details` and its chained WebSocket close reason may contain
+    arbitrary server text. Treat them only as classification hints so neither
+    credentials nor request/conversation content can reach diagnostics.
+    """
+    hints: list[str] = []
+    allowed_keys = {"message", "reason", "status", "error", "details"}
+
+    def add(value, depth: int = 0) -> None:
+        if depth > 3:
+            return
+        if isinstance(value, str):
+            hints.append(value[:1200].lower())
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if str(key).lower() in allowed_keys:
+                    add(item, depth + 1)
+
+    try:
+        add(getattr(exc, "details", None))
+    except Exception:
+        pass
+
+    context = getattr(exc, "__context__", None)
+    for _ in range(3):
+        if context is None:
+            break
+        try:
+            add(getattr(context, "reason", None))
+            received = getattr(context, "rcvd", None)
+            if received is not None:
+                add(getattr(received, "reason", None))
+            add(getattr(context, "details", None))
+            context = getattr(context, "__context__", None)
+        except Exception:
+            break
+
+    text = " ".join(hints)
+    if any(token in text for token in ("response modality", "response_modalities",
+                                       "transcription")):
+        return "server rejected response modality or transcription configuration"
+    if any(token in text for token in ("tool", "function declaration", "schema")):
+        return "server rejected a tool declaration or schema"
+    if any(token in text for token in ("audio", "mime type", "sample rate",
+                                       "realtime input")):
+        return "server rejected an audio configuration field"
+    if any(token in text for token in ("api version", "unsupported version",
+                                       "unsupported model", "model not found")):
+        return "server rejected the selected API version or model"
+    if any(token in text for token in ("invalid argument", "unknown field",
+                                       "unknown name", "setup request",
+                                       "configuration field")):
+        return "server rejected a Live setup configuration field"
+    if text:
+        return "server supplied a protocol rejection reason; raw details withheld"
+    return "server supplied no readable close reason"
+
+
+def _dedupe_live_protocol_error(last_signature, code: int | None,
+                                category: str, explanation: str):
+    """Suppress identical 1007 diagnostics until the connection recovers."""
+    if code != 1007:
+        return True, None
+    signature = (code, category, explanation)
+    return signature != last_signature, signature
 
 
 def _gemini_usable() -> bool:
@@ -419,6 +571,32 @@ TOOL_DECLARATIONS = [
             "turn off camera, that's creepy, etc."
         ),
         "parameters": {"type": "OBJECT", "properties": {}, "required": []}
+    },
+    {
+        "name": "change_voice",
+        "description": (
+            "Use this tool whenever the user explicitly asks MAYA to change her speaking voice, "
+            "including requests in English, Tamil, or Tanglish (for example: 'use Kore', "
+            "'female voice', 'Un voice female ah change pannu', or 'பெண் குரலில் பேசு'). "
+            "This changes the actual active TTS voice. Do not claim success until the tool "
+            "reports that the voice is active. Set voice_name when the user names a voice; "
+            "set gender_preference only for a gender-only request."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "voice_name": {"type": "STRING", "description": "Explicitly requested provider voice name or ID; empty if none."},
+                "gender_preference": {
+                    "type": "STRING",
+                    "enum": ["female", "male"],
+                    "description": (
+                        "Optional. Omit this field when the user has not specified "
+                        "a gender preference."
+                    ),
+                },
+            },
+            "required": [],
+        },
     },
     {
         "name": "manage_monitor",
@@ -648,6 +826,8 @@ class JarvisLive:
         self.ui.on_audio_device_change = self._on_audio_device_change
         self._reconnect_event: asyncio.Event | None = None
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
+        self._pending_voice_reconnect: dict | None = None
+        self._voice_change_failure_notice: str | None = None
 
         # ── Session resumption ─────────────────────────────────────────
         # The server issues a resumption handle every few seconds and reissues
@@ -674,6 +854,7 @@ class JarvisLive:
 
         self._enhanced_live = True  # proactive audio; auto-disabled if the server rejects it
         self._tuned_live    = True  # turn-taking / media / thinking knobs; same fallback
+        self._last_1007_diagnostic = None
 
         _base_dir = Path(__file__).resolve().parent
         _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
@@ -1393,7 +1574,8 @@ class JarvisLive:
 
         # Load customization from config
         try:
-            _cfg = json.loads(open(API_CONFIG_PATH, encoding="utf-8").read())
+            from memory.config_manager import load_api_keys
+            _cfg = load_api_keys()
             self._asst_name = (_cfg.get("assistant_name") or "MAYA").strip() or "MAYA"
             _user_name = (_cfg.get("user_name") or "").strip()
         except Exception:
@@ -1586,6 +1768,113 @@ class JarvisLive:
 
         return out
 
+    async def _change_voice(self, args: dict) -> str:
+        """Apply one validated voice-only change in the active engine."""
+        from core.voice_control import resolve_gemini_voice, resolve_pipeline_voice
+        from memory.config_manager import (
+            get_pipeline, get_provider_config, get_provider_mode, get_voice,
+            save_provider_config, save_voice,
+        )
+
+        requested = str(args.get("voice_name") or "").strip()
+        gender = str(args.get("gender_preference") or "").strip()
+        mode = get_provider_mode()
+        if mode == "gemini":
+            selected, error = resolve_gemini_voice(requested, gender)
+            if error:
+                return error
+            previous = get_voice()
+            if selected == previous:
+                return f"{selected} is already the active Gemini Live voice."
+            try:
+                save_voice(selected)
+            except Exception as exc:
+                return f"I could not save the requested voice ({type(exc).__name__}); the current voice is unchanged."
+            self._pending_voice_reconnect = {"previous": previous, "target": selected}
+            return (f"The Gemini Live session is reconnecting with {selected}. "
+                    "Do not tell the user it changed until the new session connects.")
+
+        if mode != "pipeline" or self._engine is None:
+            return "I cannot change the voice because no active conversation engine is available."
+        pipeline = get_pipeline()
+        provider_id = str(pipeline.get("tts") or "").strip()
+        tts = getattr(self._engine, "_tts", None)
+        if not provider_id or tts is None:
+            return "There is no TTS provider selected in the active pipeline."
+
+        selected, extra, error = await asyncio.to_thread(
+            resolve_pipeline_voice, provider_id, tts, requested, gender)
+        if error:
+            return error
+        field = "voice_id" if provider_id.split("@", 1)[0] == "elevenlabs" else "voice"
+        values = {field: selected, **extra}
+        try:
+            save_provider_config(provider_id, values)
+        except Exception as exc:
+            return f"I validated that voice but could not save it ({type(exc).__name__}); the active voice is unchanged."
+
+        # The pipeline is paused while its tool call is outstanding. Update this
+        # same TTS object so its history and the rest of the engine remain intact.
+        if field == "voice_id":
+            tts.voice_id = selected
+        else:
+            tts.voice = selected
+        if "follow_language" in extra:
+            tts.follow = False
+        return f"The active {provider_id} voice is now {selected}."
+
+    async def _confirm_voice_after_connect(self, session) -> None:
+        """Confirm a Gemini voice only after the requested session connected."""
+        pending = self._pending_voice_reconnect
+        if not pending and not self._voice_change_failure_notice:
+            return
+        if pending:
+            self._pending_voice_reconnect = None
+            voice = pending["target"]
+            text = (f"The application has confirmed that your Gemini Live voice is now {voice}. "
+                    "Briefly tell the user in their language that the requested voice is active. "
+                    "This is a confirmed status; do not claim any other setting changed.")
+            self.ui.write_log(f"SYS: Gemini Live voice {voice} is active.")
+        else:
+            text = self._voice_change_failure_notice
+            self._voice_change_failure_notice = None
+        try:
+            await session.send_client_content(
+                turns={"role": "user", "parts": [{"text": text}]},
+                turn_complete=True,
+            )
+        except Exception as exc:
+            self.ui.write_log(f"SYS: Voice status was logged, but spoken confirmation could not be sent ({type(exc).__name__}).")
+
+    def _rollback_failed_voice_reconnect(self) -> None:
+        """Restore the prior saved voice after a failed requested connection."""
+        pending = self._pending_voice_reconnect
+        if not pending:
+            return
+        from memory.config_manager import save_voice
+        try:
+            save_voice(pending["previous"])
+            self._voice_change_failure_notice = (
+                f"The requested Gemini Live voice {pending['target']} could not be activated. "
+                f"The previous voice {pending['previous']} has been restored. "
+                "Briefly explain this honestly to the user in their language."
+            )
+            self.ui.write_log(
+                f"ERR: Gemini Live could not activate {pending['target']}; "
+                f"the previous voice {pending['previous']} was restored."
+            )
+        except Exception as exc:
+            self._voice_change_failure_notice = (
+                f"The Gemini Live voice reconnect failed, and the previous voice could not be restored "
+                f"({type(exc).__name__}). Explain this honestly to the user."
+            )
+            self.ui.write_log(
+                "ERR: Gemini Live voice reconnect failed and the previous "
+                f"setting could not be restored ({type(exc).__name__})."
+            )
+        finally:
+            self._pending_voice_reconnect = None
+
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
@@ -1607,6 +1896,13 @@ class JarvisLive:
             return types.FunctionResponse(
                 id=fc.id, name=name,
                 response={"result": "ok", "silent": True}
+            )
+
+        if name == "change_voice":
+            result = await self._change_voice(args)
+            return types.FunctionResponse(
+                id=fc.id, name=name,
+                response={"result": result},
             )
 
         loop   = asyncio.get_event_loop()
@@ -2102,6 +2398,11 @@ class JarvisLive:
                         await self.session.send_tool_response(
                             function_responses=fn_responses
                         )
+                        # The function response must reach Gemini before its
+                        # connect-time voice setting is changed by reconnecting.
+                        if self._pending_voice_reconnect:
+                            self.request_reconnect(keep_context=False,
+                                                   reason="voice change")
                         await self._flush_pending_vision()
         except Exception as e:
             print(f"[JARVIS] ❌ Recv: {e}")
@@ -2827,6 +3128,14 @@ class JarvisLive:
                     self._vision_last_time     = 0.0
                     self._interrupted          = False
 
+                    # Clear the incident signature after recovery so a later
+                    # occurrence of the same 1007 is reported again.
+                    self._last_1007_diagnostic = None
+
+                    # Only a successfully opened session can confirm a Live
+                    # voice change. The instruction is spoken by that session.
+                    await self._confirm_voice_after_connect(session)
+
                     print("[JARVIS] Connected.")
                     if _resumed_with:
                         # Say it plainly: the difference between "it reconnected"
@@ -2960,9 +3269,65 @@ class JarvisLive:
                     self._conn_backoff = 0
                     continue
 
+                # A requested voice is persisted before reconnect so the new
+                # session can be built with it. If that connection attempt
+                # fails, restore the last known voice before the normal retry
+                # ladder proceeds; never leave a failed choice as the only
+                # saved setting.
+                if self._pending_voice_reconnect:
+                    self._rollback_failed_voice_reconnect()
+
                 err_str = str(e)
-                print(f"[JARVIS] Error ({type(e).__name__}): {e}")
-                traceback.print_exc()
+                error_category, http_status, ws_close_code = _live_error_details(e)
+                safe_reason = _safe_live_error_explanation(e)
+                log_diagnostic, self._last_1007_diagnostic = (
+                    _dedupe_live_protocol_error(
+                        self._last_1007_diagnostic, ws_close_code,
+                        error_category, safe_reason))
+                # Do not print exception text or a traceback here: SDK errors
+                # can include request metadata. These fields are sufficient to
+                # diagnose the class and safe technical reason without exposing
+                # credentials, payloads, or conversation content.
+                safe_diag = (
+                    f"type={type(e).__name__} http_status={http_status or 'none'} "
+                    f"websocket_close_code={ws_close_code or 'none'} "
+                    f"category={error_category} reason={safe_reason}"
+                )
+                if log_diagnostic:
+                    print(f"[MAYA] Gemini Live connection error: {safe_diag}")
+                    self.ui.write_log(
+                        f"SYS: Gemini Live connection error ({safe_diag}).")
+
+                if error_category == "invalid_api_key":
+                    self.ui.write_log(
+                        "ERR: Gemini rejected this API key. Check the key and enter a replacement.")
+                    self.ui.set_state("SLEEPING")
+                    self.ui.prompt_reconfig()
+                    while not self.ui._win._ready:
+                        await asyncio.sleep(1)
+                    self._conn_backoff = 3
+                    continue
+                if error_category == "authentication_failure":
+                    self.ui.write_log(
+                        "ERR: Gemini authentication failed. Check the key and its API access.")
+                    self.ui.set_state("SLEEPING")
+                    self.ui.prompt_reconfig()
+                    while not self.ui._win._ready:
+                        await asyncio.sleep(1)
+                    self._conn_backoff = 3
+                    continue
+                if error_category == "unsupported_api_or_model":
+                    if log_diagnostic:
+                        self.ui.write_log(
+                            "ERR: Gemini does not support this API or model for the current connection.")
+                elif error_category == "websocket_protocol_failure":
+                    if log_diagnostic:
+                        self.ui.write_log(
+                            "ERR: Gemini Live closed the WebSocket with a protocol error; retrying.")
+                elif error_category == "other":
+                    if log_diagnostic:
+                        self.ui.write_log(
+                            "ERR: Gemini Live failed for an unclassified reason; retrying.")
 
                 # Out of quota, or this model is not available to this key —
                 # step down the ladder and reconnect straight away. This is the
@@ -3011,29 +3376,16 @@ class JarvisLive:
                     )
                     continue
 
-                # Invalid API key — stop hammering the API, prompt re-configuration
-                if "API key not valid" in err_str or "1007" in err_str:
-                    self.ui.write_log("ERR: API key invalid — please re-enter your key.")
-                    self.ui.set_state("SLEEPING")
-                    self.ui.prompt_reconfig()
-                    while not self.ui._win._ready:
-                        await asyncio.sleep(1)
-                    print("[JARVIS] New API key saved — reconnecting...")
-                    self._conn_backoff = 3
-                    continue
-
                 # Network / timeout errors — log clearly and back off
-                is_net_err = any(k in err_str for k in (
-                    "TimeoutError", "timed out", "getaddrinfo", "CancelledError",
-                    "ConnectionRefusedError", "OSError", "Cannot connect",
-                ))
+                is_net_err = error_category == "network_timeout"
                 if is_net_err:
                     _conn_backoff = min(getattr(self, "_conn_backoff", 3) * 2, 60)
                     self._conn_backoff = _conn_backoff
-                    self.ui.write_log(
-                        f"NET: Connection failed — retrying in {_conn_backoff}s. "
-                        "(a VPN may be required)"
-                    )
+                    if log_diagnostic:
+                        self.ui.write_log(
+                            f"NET: Gemini Live network/timeout failure — retrying in {_conn_backoff}s. "
+                            "(a VPN may be required)"
+                        )
                 else:
                     self._conn_backoff = 3
             finally:

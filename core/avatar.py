@@ -30,7 +30,10 @@ import random
 
 import numpy as np
 from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
-from PyQt6.QtGui import QBrush, QColor, QPainter, QPen, QPolygonF, QRadialGradient
+from PyQt6.QtGui import (
+    QBrush, QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen,
+    QPolygonF, QRadialGradient,
+)
 
 from core.avatar_mesh import JAW_MAX, JAW_PIVOT, get_head_mesh
 
@@ -67,9 +70,10 @@ _BROW_LIFT = 0.14
 # with no loss of opening on the vowels. Only the return to rest, once talking
 # has actually stopped, is leisurely.
 _TAU_OPEN = 0.022     # jaw dropping toward a vowel
-_TAU_SHUT = 0.012     # lips closing on a consonant, mid-word
+_TAU_SHUT = 0.026     # lips closing on a consonant, across one schedule frame
 _TAU_REST = 0.055     # settling back to rest after speech ends
 _TAU_SHAPE = 0.018    # viseme openness following the schedule
+_TAU_WIDE = 0.030     # rounded/spread shape following the viseme schedule
 
 # Only the microphone path needs a level floor: it has one coarse RMS and no way
 # to tell speech from room tone. JARVIS's own voice arrives as a per-20 ms
@@ -149,6 +153,22 @@ class HoloAvatar:
         # Callers size the head to the room they have with this.
         self.SPAN = mesh["span"][0] - mesh["span"][1]
 
+        # The portrait is a cached transparent cutout. Keep the geometry above
+        # as a fallback for source trees or frozen builds missing the asset.
+        # Its source canvas is 3:2, and the central HUD reserves two head radii
+        # vertically; drawing the full canvas at that ratio keeps the portrait
+        # proportions intact while its alpha bounds define the visible width.
+        self._portrait = self._load_portrait()
+        self._portrait_speaking = self._load_portrait("maya_face_speaking.png")
+        self._portrait_tints = {}
+        if not self._portrait.isNull():
+            self.SPAN = 2.0
+            self._portrait_tints = {
+                "orange": self._portrait,
+                "green": self._tint_eye_glow(self._portrait, (76, 255, 163)),
+                "cyan": self._tint_eye_glow(self._portrait, (68, 226, 255)),
+            }
+
         self._lut_cache: list = []
         self._lut_key = None
 
@@ -156,6 +176,9 @@ class HoloAvatar:
         self._v = np.empty((n, 3), dtype=np.float32)
 
         self._t = 0.0
+        self._state = ""
+        self._speaking = False
+        self._muted = False
         self._sway = 0.0           # integrated sway phase — see step()
         self._yaw = 0.0
         self._pitch = 0.0
@@ -203,6 +226,48 @@ class HoloAvatar:
         self._wide = 0.0           # smoothed lip spread, -1 round .. +1 spread
         self._v_peak = 0.18        # running estimate of this voice's loud level
 
+    @staticmethod
+    def _load_portrait(filename: str = "maya_face.png") -> QImage:
+        """Load the bundled MAYA cutout once, without touching user data."""
+        try:
+            from core.paths import resource
+            image = QImage(str(resource("assets", filename)))
+            if image.isNull():
+                return QImage()
+            return image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        except Exception:
+            return QImage()
+
+    @staticmethod
+    def _tint_eye_glow(source: QImage, target: tuple[int, int, int]) -> QImage:
+        """Retint only the warm iris pixels, preserving their shading/details."""
+        image = source.copy()
+        # The source portrait's iris centers and bounds, in source-image pixels.
+        # Keeping the mask local avoids recolouring the orange armor accents.
+        for cx in (682, 890):
+            rx, ry = 43.0, 31.0
+            for y in range(max(0, int(477 - ry)), min(image.height(), int(478 + ry))):
+                dy = (y - 477.5) / ry
+                for x in range(max(0, int(cx - rx)), min(image.width(), int(cx + rx))):
+                    dx = (x - cx) / rx
+                    if dx * dx + dy * dy > 1.0:
+                        continue
+                    color = image.pixelColor(x, y)
+                    red, green, blue = color.red(), color.green(), color.blue()
+                    if red < 65 or red <= green * 1.14 or green <= blue * 1.04:
+                        continue
+                    # Scale the target hue to the source pixel's luminance so
+                    # the iris texture, reflections and dark pupil remain legible.
+                    lum = max(24.0, 0.213 * red + 0.715 * green + 0.072 * blue)
+                    tr, tg, tb = target
+                    target_lum = 0.213 * tr + 0.715 * tg + 0.072 * tb
+                    scale = lum / max(1.0, target_lum)
+                    color.setRed(max(0, min(255, int(tr * scale))))
+                    color.setGreen(max(0, min(255, int(tg * scale))))
+                    color.setBlue(max(0, min(255, int(tb * scale))))
+                    image.setPixelColor(x, y, color)
+        return image
+
     # ── animation ───────────────────────────────────────────────────────────
 
     def _mouth_step(self, dt: float, amp: float, live: bool,
@@ -225,7 +290,7 @@ class HoloAvatar:
             # than a constant: it then reads the same whether the user has the
             # volume low or the model happens to be speaking softly.
             self._v_peak = max(v_level, self._v_peak - dt * 0.55)
-            ref = max(0.18, self._v_peak)
+            ref = max(0.10, self._v_peak)
             # The floor is a fraction of this voice's own loud level, not a
             # fixed number, so it means the same thing at any volume and in any
             # language. A stop consonant drops 20 dB or more below the vowels
@@ -233,8 +298,12 @@ class HoloAvatar:
             # exactly zero rather than at some small positive value the curve
             # would otherwise lift back up. That lift is what kept the mouth
             # from ever quite shutting between words.
-            q = (v_level - _CLOSE_FRAC * ref) / (ref * (1.0 - _CLOSE_FRAC))
-            drive = max(0.0, min(1.0, q)) ** 0.85 * (shape ** 0.75)
+            q = (v_level / ref - _CLOSE_FRAC) / (1.0 - _CLOSE_FRAC)
+            level_drive = max(0.0, min(1.0, q)) ** 0.65
+            # Viseme openness describes a shape class, not a direct jaw angle.
+            # A gentler curve keeps /i/, /u/ and consonants distinct without
+            # forcing them all through the closed-mouth threshold.
+            drive = level_drive * (shape ** 0.60)
 
         target = min(1.0, drive) if live else 0.0
         if target > self._mouth:
@@ -265,6 +334,8 @@ class HoloAvatar:
         t = self._t
         amp = max(0.0, min(1.0, float(amp)))
         live = speaking and not muted
+        self._speaking = bool(speaking)
+        self._muted = bool(muted)
 
         # Idle sway. The phase is *integrated* rather than taken as
         # sin(t * rate * speed): multiplying absolute time by a speed that
@@ -305,10 +376,16 @@ class HoloAvatar:
         # of audio, and at 60 fps that alone made the mouth behave differently
         # than at 20.
         if v_seq is not None:
-            for lv, op, _wd in v_seq:
+            for lv, op, wd in v_seq:
                 self._mouth_step(v_hop, amp, live, op, lv)
+                wide_t = wd if live else 0.0
+                self._wide += (max(-1.0, min(1.0, wide_t)) - self._wide) * _rate(
+                    v_hop, _TAU_WIDE)
         else:
             self._mouth_step(dt, amp, live, v_open, v_level)
+            wide_t = v_wide if (live and v_open is not None) else 0.0
+            self._wide += (max(-1.0, min(1.0, wide_t)) - self._wide) * _rate(
+                dt, _TAU_WIDE)
 
         # Syllable emphasis. Applied unconditionally: `_emph` decays to zero on
         # its own once the mouth closes, whereas gating it on `live` deleted the
@@ -338,6 +415,7 @@ class HoloAvatar:
 
         # ── what the state does to the face ─────────────────────────────────
         st = (state or "").upper()
+        self._state = st
         thinking = st in ("THINKING", "PROCESSING")
         asleep = st in ("SLEEPING", "STANDBY", "OFFLINE")
 
@@ -390,11 +468,6 @@ class HoloAvatar:
         for i, b in enumerate(self._gaze_bias):
             tgt = max(-1.0, min(1.0, self._gaze_tgt[i] + b))
             self._gaze[i] += (tgt - self._gaze[i]) * 0.30
-
-        # Lips lead the jaw slightly in real speech, so they track a touch
-        # faster; they also relax to neutral the moment the voice stops.
-        wide_t = v_wide if (live and v_open is not None) else 0.0
-        self._wide += (max(-1.0, min(1.0, wide_t)) - self._wide) * _rate(dt, 0.030)
 
         self._glow += ((0.0 if muted else amp) - self._glow) * (
             0.35 if (0.0 if muted else amp) > self._glow else 0.10)
@@ -487,6 +560,9 @@ class HoloAvatar:
         if bg is None:
             bg = QColor(0, 0, 0)
         amp = self._glow
+        if not self._portrait.isNull():
+            self._paint_portrait(p, cx, cy, r, primary, accent, bg, amp)
+            return
         verts, norms = self._pose()
 
         # ── aura ────────────────────────────────────────────────────────────
@@ -510,6 +586,176 @@ class HoloAvatar:
             self._paint_surface(p, xs, ys, norms, verts, primary, bg, amp)
         self._paint_wire(p, xs, ys, norms, verts, primary, bg, amp)
         self._paint_features(p, xs, ys, norms, r, primary, accent, bg, amp)
+
+    def _paint_portrait(self, p: QPainter, cx: float, cy: float, r: float,
+                        primary: QColor, accent: QColor, bg: QColor,
+                        amp: float) -> None:
+        """Draw MAYA's cutout with lightweight eye and viseme-driven mouth layers."""
+        # Keep the old holographic aura and its audio response around the new
+        # portrait; the HUD frame, waveform and state text remain HudCanvas work.
+        ar = r * 1.95
+        grad = QRadialGradient(cx, cy, ar)
+        grad.setColorAt(0.00, _c(primary, 24 + 45 * amp))
+        grad.setColorAt(0.38, _c(primary, 14 + 27 * amp))
+        grad.setColorAt(1.00, _c(primary, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(grad))
+        p.drawEllipse(QRectF(cx - ar, cy - ar, ar * 2, ar * 2))
+
+        state = (self._state or "").upper()
+        if self._speaking and not self._muted:
+            tone = "orange"
+        elif state == "LISTENING":
+            tone = "green"
+        else:
+            tone = "cyan"
+        mouth_mix = 0.0
+        if self._speaking and not self._muted and not self._portrait_speaking.isNull():
+            # A separately derived speaking plate has the baked neutral lips
+            # removed. Crossfade the original friendly smile as the mouth
+            # opens, avoiding a hard switch or an unnatural closed line.
+            portrait = self._portrait_speaking
+            blend = max(0.0, min(1.0, (self._mouth - 0.045) / 0.255))
+            mouth_mix = blend * blend * (3.0 - 2.0 * blend)
+        else:
+            portrait = self._portrait_tints.get(tone, self._portrait)
+
+        # A restrained idle breath and head sway retain motion without bending
+        # the portrait or changing its proportions.
+        breath = 1.0 + 0.0035 * math.sin(self._t * 0.72) + 0.003 * amp
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(math.degrees(self._yaw) * 0.30)
+        p.scale(breath, breath)
+        p.translate(-cx, -cy)
+
+        p.translate(cx - 1.5 * r, cy - r)
+        p.scale((3.0 * r) / portrait.width(), (2.0 * r) / portrait.height())
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.drawImage(QPointF(0, 0), portrait)
+        if mouth_mix < 1.0 and self._speaking and not self._muted:
+            p.save()
+            p.setOpacity(p.opacity() * (1.0 - mouth_mix))
+            p.drawImage(QPointF(0, 0), self._portrait_tints.get("orange", self._portrait))
+            p.restore()
+
+        # Tiny moving catchlights provide a readable, subtle gaze cue; the
+        # existing eye artwork and iris details stay in the cached portrait.
+        for eye_x in (682.0, 890.0):
+            gx = eye_x + self._gaze[0] * 4.0
+            gy = 477.5 + self._gaze[1] * 3.0
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(_c(accent, 95 + 55 * amp)))
+            p.drawEllipse(QPointF(gx, gy), 3.2, 3.2)
+            p.setBrush(QBrush(QColor(230, 247, 255, 210)))
+            p.drawEllipse(QPointF(gx - 0.7, gy - 0.8), 1.1, 1.1)
+
+        if self._blink > 0.04:
+            self._paint_portrait_blink(p, accent)
+        if self._speaking and not self._muted and mouth_mix > 0.0:
+            p.save()
+            p.setOpacity(p.opacity() * mouth_mix)
+            self._paint_portrait_mouth(p, accent)
+            p.restore()
+
+        p.restore()
+
+    def _paint_portrait_blink(self, p: QPainter, accent: QColor) -> None:
+        """Close each eye with a soft skin-toned lid following the source eye."""
+        amount = max(0.0, min(1.0, self._blink))
+        p.save()
+        for x in (624.0, 830.0):
+            y, w, h = 449.0, 118.0, 67.0
+            top = y + h * 0.10
+            corner = y + h * 0.53
+            close_y = y + h * (0.54 + 0.43 * amount)
+            path = QPainterPath(QPointF(x, corner))
+            path.cubicTo(x + w * 0.18, top, x + w * 0.36, top - 2, x + w * 0.50, top)
+            path.cubicTo(x + w * 0.70, top + 1, x + w * 0.84, top + 9, x + w, corner)
+            path.lineTo(x + w, close_y)
+            path.cubicTo(x + w * 0.72, close_y + 2, x + w * 0.30, close_y + 2, x, close_y)
+            path.closeSubpath()
+
+            skin = QLinearGradient(x, top, x, close_y)
+            skin.setColorAt(0.0, QColor(92, 126, 162, 242))
+            skin.setColorAt(1.0, QColor(124, 164, 201, 248))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(skin))
+            p.drawPath(path)
+            if amount > 0.62:
+                lid = QPainterPath(QPointF(x + 3, close_y))
+                lid.cubicTo(x + w * 0.32, close_y - 4,
+                            x + w * 0.68, close_y - 4, x + w - 3, close_y)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(_c(accent, 75), 2.0))
+                p.drawPath(lid)
+        p.restore()
+
+    def _paint_portrait_mouth(self, p: QPainter, accent: QColor) -> None:
+        """Draw an audio/viseme-shaped mouth opening over the neutral lips."""
+        opening = max(0.0, min(1.0, self._mouth))
+        spread = max(-1.0, min(1.0, self._wide))
+        cx, cy = 796.0, 651.0
+        # `_mouth` combines normalized PCM energy and viseme openness. The
+        # power curve turns its small but meaningful values into slight-open
+        # articulations; spread independently controls E/I versus O/U geometry.
+        aperture = opening ** 0.72
+        rounding = max(0.0, -spread)
+        widening = max(0.0, spread)
+        width = 128.0 * (1.0 + 0.28 * widening - 0.48 * rounding)
+        height = 4.0 + 52.0 * aperture + 18.0 * rounding - 8.0 * widening
+
+        half_w = width * 0.5
+        half_h = max(1.8, height * 0.5)
+
+        if opening < 0.055:
+            # Retain the original friendly smile for bilabial closures/rest.
+            return
+
+        corner_y = cy - 2.0 - 2.0 * max(0.0, spread)
+        mouth = QPainterPath(QPointF(cx - half_w, corner_y))
+        mouth.cubicTo(cx - width * 0.30, cy - half_h * 0.90,
+                      cx + width * 0.30, cy - half_h * 0.90,
+                      cx + half_w, corner_y)
+        mouth.cubicTo(cx + width * 0.28, cy + half_h,
+                      cx - width * 0.28, cy + half_h,
+                      cx - half_w, corner_y)
+        mouth.closeSubpath()
+
+        cavity = QLinearGradient(cx, cy - half_h, cx, cy + half_h)
+        cavity.setColorAt(0.0, QColor(28, 10, 23, 245))
+        cavity.setColorAt(0.58, QColor(61, 12, 34, 250))
+        cavity.setColorAt(1.0, QColor(118, 38, 62, 235))
+        p.setBrush(QBrush(cavity))
+        p.setPen(QPen(QColor(194, 118, 143, 215), 2.2))
+        p.drawPath(mouth)
+
+        if opening > 0.24:
+            # Teeth and tongue are clipped to the moving opening, so rounded,
+            # spread and intermediate forms reveal different amounts naturally.
+            p.save()
+            p.setClipPath(mouth)
+            tooth_ratio = max(0.32, min(0.86,
+                                        0.58 + 0.30 * widening - 0.30 * rounding))
+            tooth_half = half_w * tooth_ratio
+            teeth = QPainterPath(QPointF(cx - tooth_half, cy - half_h * 0.60))
+            teeth.cubicTo(cx - width * tooth_ratio * 0.28, cy - half_h * 0.82,
+                          cx + width * tooth_ratio * 0.28, cy - half_h * 0.82,
+                          cx + tooth_half, cy - half_h * 0.60)
+            teeth.lineTo(cx + tooth_half * 0.92, cy - half_h * 0.12)
+            teeth.cubicTo(cx + width * tooth_ratio * 0.25, cy - half_h * 0.04,
+                          cx - width * tooth_ratio * 0.25, cy - half_h * 0.04,
+                          cx - tooth_half * 0.92, cy - half_h * 0.12)
+            teeth.closeSubpath()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(218, 234, 245, 235)))
+            p.drawPath(teeth)
+            if opening > 0.62 and rounding < 0.35:
+                p.setBrush(QBrush(QColor(151, 55, 82, 155)))
+                p.drawEllipse(QRectF(cx - width * 0.20,
+                                     cy + half_h * 0.26,
+                                     width * 0.40, max(3.0, half_h * 0.34)))
+            p.restore()
 
     def _paint_surface(self, p: QPainter, xs, ys, norms, verts,
                        primary: QColor, bg: QColor, amp: float) -> None:
